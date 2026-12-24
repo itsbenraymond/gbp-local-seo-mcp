@@ -9,6 +9,7 @@ import { checkBusinessName, checkDescription, checkPost, checkReviewRequest, che
 import { auditProfile, buildReviewLink, suspensionTriage, compareNap, draftSpamReport, optimisationChecklist } from "../src/profile-tools.js";
 import { safeUrl } from "../src/website.js";
 import worker, { TOOLS, listTools } from "../src/index.js";
+import { PUBLIC_OPENSEO } from "../src/openseo-list.js";
 
 test("name: stuffed name fails, real name passes", () => {
   assert.equal(checkBusinessName({ name: "Fins Up Electrical | Best Emergency Electrician Redcliffe 24/7" }).verdict, "FAIL");
@@ -96,7 +97,7 @@ test("every tool is annotated for the directory", () => {
     assert.ok(t.description.length < 600, t.name);
     assert.equal(t.inputSchema.type, "object");
   }
-  assert.equal(TOOLS.length, 19);
+  assert.equal(TOOLS.length, 36);
 });
 
 const rpc = (body, headers = {}) => worker.fetch(new Request("https://x/mcp", { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, body: JSON.stringify(body) }), {});
@@ -107,7 +108,7 @@ test("protocol: initialize, notification 202, list, call, errors", async () => {
   assert.ok(init.result.capabilities.tools);
   assert.equal((await rpc({ jsonrpc: "2.0", method: "notifications/initialized" })).status, 202);
   const list = await (await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
-  assert.equal(list.result.tools.length, 19);
+  assert.equal(list.result.tools.length, 36);
   assert.ok(!("run" in list.result.tools[0]));
   const call = await (await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "check_gbp_post", arguments: { text: "Call 0412 345 678 now" } } })).json();
   assert.match(call.result.content[0].text, /FAIL/);
@@ -145,6 +146,7 @@ test("no promo in any tool output, attribution on every one", async () => {
     // Network-bound tools: nothing to fetch in a unit test. Their sources are
     // checked for promo text below, same as the website audit always has been.
     if (["audit_website_local_seo", "find_google_profile", "read_site_reviews", "list_site_services"].includes(tl.name)) continue;
+    if (PUBLIC_OPENSEO.includes(tl.name)) continue; // live research tools: test/openseo.test.mjs stubs their network
     const r = await rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tl.name, arguments: samples[tl.name] } });
     const text = (await r.json()).result.content[0].text;
     assert.ok(text.endsWith(ATTR), tl.name + " missing attribution");

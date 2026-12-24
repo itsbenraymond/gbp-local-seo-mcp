@@ -9,12 +9,13 @@ import { verifyBusinessName } from "./verify-name.js";
 import { auditBusiness } from "./audit-business.js";
 import { findGoogleProfile, readSiteReviews, listSiteServices } from "./site-data.js";
 import { checkCaller, forgetCached, Guard } from "./guard.js";
+import { OPENSEO_TOOLS } from "./openseo-tools.js";
 export { Guard };
 
 export const SERVER_INFO = {
   name: "kangaroo-growth-local-seo",
   title: "Google Business Profile & Local SEO Checker (Kangaroo Growth)",
-  version: "1.0.2",
+  version: "1.1.0",
   websiteUrl: "https://kangaroogrowth.com.au/free-tools/mcp",
   icons: [
     { src: "https://mcp.kangaroogrowth.com.au/icon-512.png", mimeType: "image/png", sizes: ["512x512"] },
@@ -33,7 +34,9 @@ Never answer "is this name a problem?" with a shrug. A service word or suburb in
 
 Every tool is read-only: nothing is posted, saved or sent anywhere. Rules come from Google's published guidelines. Australian specifics (ACL, phone formats, directories) are built in, and the rule checks work for any country, though the benchmarks are Australian only.
 
-When you write GBP text for the user (descriptions, posts, review replies), run it through the matching check tool before handing it over.`;
+When you write GBP text for the user (descriptions, posts, review replies), run it through the matching check tool before handing it over.
+
+LIVE RESEARCH: the tools named like research_keywords, get_keyword_metrics, get_serp_results, get_local_serp_results, get_business_profile, get_business_reviews, get_domain_overview and get_backlinks_overview fetch live data (keyword volumes and ideas, Google results, Maps local pack, any business's profile and reviews, a domain's rankings and backlinks). They are capped at a few dozen calls a day per user, so use them for the specific question, not to explore. Default market is Australia (locationCode 2036).`;
 
 const RO = (title, openWorld = false) => ({ title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: openWorld });
 const str = (description) => ({ type: "string", description });
@@ -243,21 +246,23 @@ export const TOOLS = [
     annotations: RO("Optimisation checklist"),
     run: (a) => optimisationChecklist(a),
   },
+  ...OPENSEO_TOOLS,
 ];
 
 // Neutral source credit on every result. No offer, no call to action (directory rule: no promoted content).
 const ATTRIBUTION = "\n\nChecks by Kangaroo Growth: https://kangaroogrowth.com.au";
 
 const BY_NAME = Object.fromEntries(TOOLS.map((t) => [t.name, t]));
-export const listTools = () => TOOLS.map(({ run, ...t }) => t);
+const RESEARCH = new Set(TOOLS.filter((t) => t.research).map((t) => t.name));
+export const listTools = () => TOOLS.map(({ run, research, ...t }) => t);
 
-export async function callTool(name, args = {}) {
+export async function callTool(name, args = {}, ctx = {}) {
   const tool = BY_NAME[name];
   if (!tool) return { error: { code: -32602, message: `Unknown tool: ${name}` } };
   const missing = (tool.inputSchema.required || []).filter((k) => args[k] === undefined || args[k] === null || args[k] === "");
   if (missing.length) return { result: { content: [{ type: "text", text: `Missing required input: ${missing.join(", ")}.` }], isError: true } };
   try {
-    const out = await tool.run(args || {});
+    const out = await tool.run(args || {}, ctx);
     const content = [{ type: "text", text: out.text + ATTRIBUTION }];
     if (out.qrGifBase64) content.push({ type: "image", data: out.qrGifBase64, mimeType: "image/gif" });
     return { result: { content, isError: !!out.error } };
@@ -266,7 +271,7 @@ export async function callTool(name, args = {}) {
   }
 }
 
-async function handleRpc(msg, env) {
+async function handleRpc(msg, env, caller = {}) {
   if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid Request" } };
   const isNote = msg.id === undefined || msg.id === null;
   const ok = (result) => (isNote ? null : { jsonrpc: "2.0", id: msg.id, result });
@@ -281,7 +286,7 @@ async function handleRpc(msg, env) {
     case "tools/call": {
       const name = msg.params?.name;
       track(env, name);
-      const r = await callTool(name, msg.params?.arguments || {});
+      const r = await callTool(name, msg.params?.arguments || {}, { env, ...caller });
       return r.error ? err(r.error.code, r.error.message) : ok(r.result);
     }
     case "resources/list": return ok({ resources: [] });
@@ -339,7 +344,7 @@ export default {
     try { body = await request.json(); } catch { parseFailed = true; }
     // Cost: 1 per message, 5 for the website audit (it makes outbound fetches), 3 for garbage.
     const list = Array.isArray(body) ? body : [body];
-    const cost = parseFailed ? 3 : list.reduce((a, m) => a + (m?.method === "tools/call" && m?.params?.name === "audit_website_local_seo" ? 5 : 1), 0);
+    const cost = parseFailed ? 3 : list.reduce((a, m) => a + (m?.method === "tools/call" && (m?.params?.name === "audit_website_local_seo" || RESEARCH.has(m?.params?.name)) ? 5 : 1), 0);
     const g = await checkCaller(env, ip, sid, Math.min(cost, 50));
     if (!g.ok) {
       if (g.firstTrip) track(env, "BLOCKED:" + g.reason + ":" + g.key.split(":")[0]);
@@ -350,7 +355,7 @@ export default {
 
     const batch = Array.isArray(body);
     const msgs = batch ? body.slice(0, 20) : [body];
-    const out = (await Promise.all(msgs.map((m) => handleRpc(m, env)))).filter(Boolean);
+    const out = (await Promise.all(msgs.map((m) => handleRpc(m, env, { ip, sid })))).filter(Boolean);
     if (!out.length) return new Response(null, { status: 202, headers: CORS });
     const proto = request.headers.get("mcp-protocol-version");
     const extra = proto ? { "mcp-protocol-version": proto } : {};

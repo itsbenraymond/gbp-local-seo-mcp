@@ -13,7 +13,13 @@ export const LIMITS = {
   direct: { burst10s: 20, perMin: 60, perDay: 1500 },
   session: { burst10s: 20, perMin: 60, perDay: 1500 },
   platformIp: { burst10s: 400, perMin: 1500, perDay: 200000 },
+  // The OpenSEO research tools (src/openseo-tools.js) use our scraper and Planner quota: tighter caps,
+  // per caller and for everyone together. Hitting one refuses research only, never the other tools,
+  // and never escalates (no strikes): the counter resets after 24 hours.
+  research: { burst10s: 4, perMin: 10, perDay: 25 },
+  researchGlobal: { burst10s: 40, perMin: 120, perDay: 400 },
 };
+const SOFT_KINDS = new Set(["research", "researchGlobal"]);
 export const BLOCK_STEPS_MS = [60 * 60e3, 24 * 60 * 60e3, 7 * 24 * 60 * 60e3];
 const PLATFORM_IP_BLOCK_MS = 60e3;
 
@@ -70,6 +76,24 @@ export async function checkCaller(env, ip, sessionId, cost = 1) {
 
 export function forgetCached(key) { blockedCache.delete(key); }
 
+// Research budget: one counter per caller (same key as the main guard, prefixed) and one shared by all.
+// A guard outage lets the call through, like checkCaller.
+export async function checkResearch(env, ip = "0.0.0.0", sessionId = "") {
+  if (!env?.GUARD) return { ok: true };
+  const { key } = callerKey(ip, sessionId);
+  const hit = async (k, kind) => {
+    try {
+      const res = await env.GUARD.get(env.GUARD.idFromName(k)).fetch(`https://guard/hit?kind=${kind}&cost=1`);
+      return await res.json();
+    } catch { return { ok: true }; }
+  };
+  const mine = await hit(`r:${key}`, "research");
+  if (!mine.ok) return { ok: false, message: `Daily limit reached for the live research tools (${LIMITS.research.perDay} a day per user). The check and audit tools still work. Try again tomorrow.` };
+  const all = await hit("r:global", "researchGlobal");
+  if (!all.ok) return { ok: false, message: "The live research tools are at today's limit for everyone. The check and audit tools still work. Try again later." };
+  return { ok: true };
+}
+
 export class Guard {
   constructor(ctx) {
     this.ctx = ctx;
@@ -99,9 +123,18 @@ export class Guard {
     else if (sum(60e3) > lim.perMin) reason = "per_minute";
     else if (this.day.count > lim.perDay) reason = "per_day";
     // persist the daily count now and then, not on every hit (storage writes are the costly part)
-    if (this.day.count % 25 === 0) await this.ctx.storage.put("day", this.day);
+    if (SOFT_KINDS.has(kind) || this.day.count % 25 === 0) await this.ctx.storage.put("day", this.day);
     if (!reason) return { ok: true };
     let ms;
+    if (SOFT_KINDS.has(kind)) {
+      // Research caps: refuse until the window clears, no strikes, nothing escalates.
+      this.hits = this.hits.filter(([t]) => now - t < 60e3);
+      ms = reason === "per_day" ? Math.max(60e3, this.day.start + 864e5 - now) : 60e3;
+      this.block = { until: now + ms, reason, at: now };
+      await this.ctx.storage.put("block", this.block);
+      await this.ctx.storage.put("day", this.day);
+      return { ok: false, until: this.block.until, reason };
+    }
     if (kind === "platformIp") ms = PLATFORM_IP_BLOCK_MS;
     else { ms = BLOCK_STEPS_MS[Math.min(this.strikes, BLOCK_STEPS_MS.length - 1)]; this.strikes += 1; await this.ctx.storage.put("strikes", this.strikes); }
     this.block = { until: now + ms, reason, at: now };
